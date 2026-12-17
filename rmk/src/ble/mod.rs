@@ -54,6 +54,8 @@ pub(crate) mod profile;
 #[cfg(any(feature = "split", feature = "dongle"))]
 pub(crate) mod scan;
 pub(crate) mod sleep;
+/// Fork patch: Bluetooth on/off key
+pub mod toggle;
 
 #[cfg(all(feature = "subrating", feature = "_no_subrating"))]
 compile_error!("You may not enable feature `subrating` on unsupported platforms!");
@@ -287,6 +289,12 @@ async fn run_ble_keyboard<
             #[cfg(not(feature = "dongle"))]
             let adv = Adv::Host { name: product_name };
 
+            // Fork patch: Bluetooth switched off by the user key: stay idle until it is back on
+            if !toggle::ble_enabled() {
+                set_ble_state(BleState::Inactive);
+                toggle::wait_ble_enabled().await;
+            }
+
             // Wait for 10ms to ensure the USB is checked
             Timer::after_millis(10).await;
             info!("[adv] advertising");
@@ -294,7 +302,10 @@ async fn run_ble_keyboard<
 
             match select(
                 advertise(&mut peripheral, &server.server, adv, Duration::from_secs(300)),
-                profile_manager.update_profile(),
+                // Fork patch: switching Bluetooth off ends advertising like a profile change
+                async {
+                    select(profile_manager.update_profile(), toggle::wait_ble_disabled()).await;
+                },
             )
             .await
             {
@@ -333,7 +344,10 @@ async fn run_ble_keyboard<
                             #[cfg(feature = "host")]
                             host_service,
                         ),
-                        profile_manager.update_profile(),
+                        // Fork patch: switching Bluetooth off disconnects like a profile change
+                        async {
+                            select(profile_manager.update_profile(), toggle::wait_ble_disabled()).await;
+                        },
                     )
                     .await
                     {

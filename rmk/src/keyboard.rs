@@ -1756,6 +1756,10 @@ impl<'a> Keyboard<'a> {
                     #[cfg(not(feature = "_no_usb"))]
                     crate::state::toggle_preferred().await;
                 }
+                // Fork patch: Bluetooth on/off (id differs in split builds, see ble/toggle.rs)
+                if id == crate::ble::toggle::BLE_TOGGLE_USER_KEY {
+                    crate::ble::toggle::toggle_ble_enabled();
+                }
                 // Short press of the dongle key: switch to the dongle slot. Also runs
                 // after a 5s hold, where it is a no-op (the hold already put the
                 // keyboard on the dongle profile or was an in-place authorization).

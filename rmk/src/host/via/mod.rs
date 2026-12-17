@@ -11,6 +11,7 @@ use crate::host::via::keycode_convert::{from_via_keycode, to_via_keycode};
 use crate::keymap::KeyMap;
 use crate::{MACRO_SPACE_SIZE, boot};
 
+pub mod custom;
 pub(crate) mod keycode_convert;
 mod vial;
 
@@ -125,17 +126,11 @@ impl<'a> VialService<'a> {
             ViaCommand::DynamicKeymapReset => {
                 warn!("Dynamic keymap reset -- not supported")
             }
-            ViaCommand::CustomSetValue => {
-                // backlight/rgblight/rgb matrix/led matrix/audio settings here
-                warn!("Custom set value -- not supported")
-            }
-            ViaCommand::CustomGetValue => {
-                // backlight/rgblight/rgb matrix/led matrix/audio settings here
-                warn!("Custom get value -- not supported")
-            }
-            ViaCommand::CustomSave => {
-                // backlight/rgblight/rgb matrix/led matrix/audio settings here
-                warn!("Custom get value -- not supported")
+            ViaCommand::CustomSetValue | ViaCommand::CustomGetValue | ViaCommand::CustomSave => {
+                // Fork patch: backlight/rgblight/... settings are handled by the firmware
+                if !custom::dispatch(&report.output_data, &mut report.input_data) {
+                    warn!("Custom value command -- not supported")
+                }
             }
             ViaCommand::EepromReset => {
                 warn!("Resetting storage..");

@@ -25,3 +25,6 @@ pub(crate) mod via;
 pub use rynk::RynkService as HostService;
 #[cfg(feature = "vial")]
 pub use via::VialService as HostService;
+// Fork patch: firmware-side handler for VIA lighting commands
+#[cfg(feature = "vial")]
+pub use via::custom::{ViaCustomHandler, set_via_custom_handler};

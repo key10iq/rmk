@@ -54,6 +54,12 @@ impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize> KeymapData<ROW,
 impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCODER: usize>
     KeymapData<ROW, COL, NUM_LAYER, NUM_ENCODER>
 {
+    /// Fork patch: default VIA/Vial layout options, used until Vial saves a selection.
+    pub const fn with_layout_option(mut self, layout_option: u32) -> Self {
+        self.layout_option = layout_option;
+        self
+    }
+
     /// Create keymap data for a keyboard with encoders.
     pub const fn new_with_encoder(
         keymap: [[[KeyAction; COL]; ROW]; NUM_LAYER],

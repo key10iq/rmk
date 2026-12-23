@@ -1,11 +1,11 @@
-//! Dongle firmware (`dongle` feature): a BLE central that relays one bonded
-//! RMK keyboard to a USB host.
+//! Dongle firmware (`dongle` feature): a BLE central that relays one of its
+//! bonded RMK keyboards at a time to a USB host.
 //!
 //! Toward the keyboard it is a HID-over-GATT client; for everything else it is
 //! a relay. The keyboard's host protocol (Rynk frames, or Vial reports with the
 //! `vial` feature) passes through unparsed in both directions, so the dongle
 //! answers no command of its own and never tracks the protocol. Keymaps and
-//! storage stay on the keyboard; the dongle stores only one bond.
+//! storage stay on the keyboard; the dongle stores only the bonds.
 //!
 //! Two tasks, joined by [`Dongle::run`]:
 //! - `ble_task`: the trouble runner, with the scan handler below;
@@ -51,19 +51,23 @@ use crate::dongle::event::{DONGLE_EVENT_CHAR_UUID, DONGLE_EVENT_SERVICE_UUID, Do
 use crate::event::{ConnectionStatusChangeEvent, EventSubscriber, LedIndicatorEvent, SubscribableEvent, publish_event};
 use crate::hid::{KeyboardReport, Report};
 use crate::keyboard::current_led_indicator;
-use crate::state::current_usb_state;
+use crate::state::{current_profile, current_usb_state};
 use crate::{DONGLE_PAIRING_WINDOW_SECS, RawMutex};
 
-/// The dongle relays exactly one keyboard.
+/// The dongle relays exactly one keyboard at a time.
 const DONGLE_CONNECTIONS_MAX: usize = 1;
+
+/// Fork patch: how many keyboards the dongle remembers, one bond slot each. Their addresses have to
+/// fit into the controller's filter accept list, which holds 8 on Nordic chips.
+const DONGLE_KEYBOARDS: usize = 8;
 
 /// trouble's `CHANNELS` counts only dynamic L2CAP channels (fixed
 /// signalling/ATT/SMP are free); the dongle only talks GATT, so zero.
 const DONGLE_L2CAP_CHANNELS_MAX: usize = 0;
 
-/// The trailing `1, 2` are `ADV_SETS` (its default) and `BONDS`: the old bond
-/// is pruned only after a new pairing succeeds, so replacing the keyboard
-/// briefly holds two — one slot would lose the new bond on reboot.
+/// The trailing `1, 2` are `ADV_SETS` (its default) and `BONDS`: the stack holds
+/// the bond of the active slot only, and one that is replaced is pruned only
+/// after the new pairing succeeds — one slot would lose the new bond on reboot.
 type DongleBleResources = HostResources<DefaultPacketPool, DONGLE_CONNECTIONS_MAX, DONGLE_L2CAP_CHANNELS_MAX, 1, 2>;
 
 /// What the 4 covers:
@@ -73,63 +77,98 @@ type DongleBleResources = HostResources<DefaultPacketPool, DONGLE_CONNECTIONS_MA
 /// - the dongle event service
 type Client<'a, C> = GattClient<'a, C, DefaultPacketPool, 4>;
 
-const BOND_SLOT: u8 = 0;
-
 /// Which keyboard a connection is to. Decides whether the link pairs or
 /// encrypts, and whether a rejected key means the stored bond is dead.
 #[derive(Clone, Copy, PartialEq)]
 enum Peer {
-    /// The keyboard this dongle already holds a bond for.
+    /// A keyboard this dongle already holds a bond for.
     Bonded,
-    /// A keyboard from a pairing window; it replaces that bond.
+    /// A keyboard from a pairing window.
     New,
 }
 
 /// What the scan handler tells [`DongleCentral`]. Inside the BLE runner it has
 /// no access to bonds or profiles, so it only reports; the dongle task decides.
 struct ScanHandler {
-    /// The bonded keyboard's address to watch; [`DongleCentral::run`] updates it
-    /// whenever it re-reads the bond.
-    bonded_addr: BlockingMutex<RawMutex, Cell<Option<BdAddr>>>,
+    /// The addresses of the bonded keyboards to watch, by slot;
+    /// [`DongleCentral::run`] updates them whenever it re-reads the bonds.
+    bonded_addrs: BlockingMutex<RawMutex, Cell<[Option<BdAddr>; DONGLE_KEYBOARDS]>>,
     /// The most recent keyboard seen seeking a dongle, and its RSSI.
     seeking_keyboard: Signal<RawMutex, ((AddrKind, BdAddr), i8)>,
-    /// The bonded keyboard was seen advertising (anything but seeking). This
-    /// blocks adopting a replacement; it never triggers a connect.
-    bonded_seen: Signal<RawMutex, ()>,
-    /// The bonded keyboard asked for the dongle: a directed advertisement, or
-    /// seeking again after clearing its bond. Only this triggers a connect.
-    bonded_asked: Signal<RawMutex, ()>,
+    /// The slot of a bonded keyboard that asked for the dongle: a directed
+    /// advertisement, or seeking again after clearing its bond. Only this
+    /// triggers a connect to it.
+    bonded_asked: Signal<RawMutex, u8>,
 }
 
 impl ScanHandler {
     fn new() -> Self {
         Self {
-            bonded_addr: BlockingMutex::new(Cell::new(None)),
+            bonded_addrs: BlockingMutex::new(Cell::new([None; DONGLE_KEYBOARDS])),
             seeking_keyboard: Signal::new(),
-            bonded_seen: Signal::new(),
             bonded_asked: Signal::new(),
         }
     }
+
+    /// The keyboard to adopt in a pairing window that ends at `deadline`: the
+    /// strongest seen seeking within 2s of the first one. The user has set it
+    /// seeking on purpose, so it beats a bonded keyboard that asks to reconnect.
+    /// That one ends the window after a moment if no seeker shows up.
+    async fn pick_seeker(&self, mut deadline: Instant) -> Option<(AddrKind, BdAddr)> {
+        let mut best: Option<((AddrKind, BdAddr), i8)> = None;
+        while let Ok(seen) =
+            with_deadline(deadline, select(self.seeking_keyboard.wait(), self.bonded_asked.wait())).await
+        {
+            match seen {
+                Either::First((addr, rssi)) => {
+                    if best.is_none() {
+                        deadline = Instant::now() + Duration::from_secs(2);
+                    }
+                    if best.is_none_or(|(_, best_rssi)| rssi > best_rssi) {
+                        best = Some((addr, rssi));
+                    }
+                }
+                Either::Second(_) if best.is_none() => {
+                    deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+                }
+                Either::Second(_) => {}
+            }
+        }
+        best.map(|(addr, _)| addr)
+    }
+}
+
+/// The slot for a newly paired keyboard: its old one if it pairs again, else a
+/// free one, else the one after the last used, which spares that keyboard.
+fn slot_for_new(bonded: &[Option<Address>; DONGLE_KEYBOARDS], addr: BdAddr, last_used: u8) -> u8 {
+    bonded
+        .iter()
+        .position(|bond| bond.is_some_and(|bond| bond.addr == addr))
+        .or_else(|| bonded.iter().position(Option::is_none))
+        .unwrap_or((last_used as usize + 1) % DONGLE_KEYBOARDS) as u8
 }
 
 impl EventHandler for ScanHandler {
     fn on_adv_reports(&self, mut it: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = it.next() {
-            let bonded = self.bonded_addr.lock(|addr| addr.get()) == Some(report.addr);
+            let slot = self
+                .bonded_addrs
+                .lock(|addrs| addrs.get())
+                .iter()
+                .position(|addr| *addr == Some(report.addr));
             if Adv::decode(report.data) == Some(Adv::DongleSeeking) {
                 debug!("[dongle] seeking keyboard {:?} rssi {}", report.addr, report.rssi);
                 self.seeking_keyboard
                     .signal(((report.addr_kind, report.addr), report.rssi));
                 // Seeking again means it cleared its bond; the reconnect will re-pair.
-                if bonded {
-                    self.bonded_asked.signal(());
+                if let Some(slot) = slot {
+                    self.bonded_asked.signal(slot as u8);
                 }
-            } else if bonded {
-                self.bonded_seen.signal(());
-                // Directed advertisements are only reported to their target: us.
-                if report.event_kind == LeAdvEventKind::AdvDirectInd {
-                    self.bonded_asked.signal(());
-                }
+            // Directed advertisements are only reported to their target: us.
+            } else if let Some(slot) = slot
+                && report.event_kind == LeAdvEventKind::AdvDirectInd
+            {
+                self.bonded_asked.signal(slot as u8);
             }
         }
     }
@@ -178,6 +217,7 @@ where
             scan: &scan,
             router: self.router,
             profiles: ProfileManager::new(stack),
+            pairing_due: true,
         };
 
         join(crate::ble::ble_task(stack.runner(), &scan), central.run()).await;
@@ -191,7 +231,12 @@ struct DongleCentral<'b, 's: 'b, C: Controller + ControllerCmdAsync<LeSetPhy>> {
     stack: &'b Stack<'s, C, DefaultPacketPool>,
     scan: &'b ScanHandler,
     router: &'b DongleRouter,
-    profiles: ProfileManager<'b, 's, C, DefaultPacketPool, 1>,
+    /// One slot per remembered keyboard; the active one belongs to the keyboard
+    /// that is connected or was connected last.
+    profiles: ProfileManager<'b, 's, C, DefaultPacketPool, DONGLE_KEYBOARDS>,
+    /// Open a pairing window before looking for the bonded keyboards: once at
+    /// boot, and for a keyboard that has cleared its side of a bond.
+    pairing_due: bool,
 }
 
 impl<'b, 's: 'b, C> DongleCentral<'b, 's, C>
@@ -207,35 +252,44 @@ where
         self.profiles.load_bonded_devices().await;
         self.profiles.update_stack_bonds();
 
-        let bonded = self.profiles.active_bond_info().map(|b| b.info.identity.addr);
-        self.scan.bonded_addr.lock(|a| a.set(bonded.map(|addr| addr.addr)));
-        // The only chance to pair while a bond exists: one window at boot, so a
-        // keyboard the user already set seeking can replace the bonded one.
-        if bonded.is_some()
-            && let Some((kind, addr)) = self.run_pairing_window().await
-            && let Some(conn) = self.connect(Address { kind, addr }).await
-        {
-            self.run_connection(conn, Peer::New).await;
-        }
-
         loop {
-            let bonded = self.profiles.active_bond_info().map(|b| b.info.identity.addr);
-            self.scan.bonded_addr.lock(|a| a.set(bonded.map(|addr| addr.addr)));
+            let mut bonded = [None; DONGLE_KEYBOARDS];
+            for bond in self.profiles.bonds() {
+                if let Some(slot) = bonded.get_mut(bond.slot_num as usize) {
+                    *slot = Some(bond.info.identity.addr);
+                }
+            }
+            self.scan
+                .bonded_addrs
+                .lock(|addrs| addrs.set(bonded.map(|bond| bond.map(|addr: Address| addr.addr))));
+            let known: heapless::Vec<Address, DONGLE_KEYBOARDS> = bonded.iter().flatten().copied().collect();
 
-            if let Some(addr) = bonded {
-                // Connect only once the keyboard asks for the dongle; its bare address
+            let (slot, address, peer) = if core::mem::take(&mut self.pairing_due) || known.is_empty() {
+                let Some((kind, addr)) = self.run_pairing_window().await else {
+                    continue;
+                };
+                (
+                    slot_for_new(&bonded, addr, current_profile()),
+                    Address { kind, addr },
+                    Peer::New,
+                )
+            } else {
+                // Connect only once a keyboard asks for the dongle; its bare address
                 // would match its host advertising too. The accept list drops other traffic.
                 self.scan.bonded_asked.reset();
-                let session = start_scan(self.stack, DONGLE_SCAN_WINDOW, &[addr]).await;
-                self.scan.bonded_asked.wait().await;
+                let session = start_scan(self.stack, DONGLE_SCAN_WINDOW, &known).await;
+                let slot = self.scan.bonded_asked.wait().await;
                 session.stop().await;
-                if let Some(conn) = self.connect(addr).await {
-                    self.run_connection(conn, Peer::Bonded).await;
-                }
-            } else if let Some((kind, addr)) = self.run_pairing_window().await
-                && let Some(conn) = self.connect(Address { kind, addr }).await
-            {
-                self.run_connection(conn, Peer::New).await;
+                let Some(address) = bonded[slot as usize] else {
+                    continue;
+                };
+                (slot, address, Peer::Bonded)
+            };
+
+            // The stack gets the bond of the active slot, so switch before connecting.
+            self.profiles.switch_profile(slot).await;
+            if let Some(conn) = self.connect(address).await {
+                self.run_connection(conn, peer).await;
             }
             Timer::after_millis(500).await;
         }
@@ -273,46 +327,23 @@ where
         }
     }
 
-    /// Scan for keyboards seeking a dongle; return the strongest seen within 2s
-    /// of the first. Whichever shows up first wins: the bonded keyboard ends the
-    /// window with `None`, while a seeker seen before it was set seeking by the
-    /// user before the (re)plug — that beats the automatic reconnect.
+    /// Scan for keyboards seeking a dongle and return the one to adopt, see
+    /// [`ScanHandler::pick_seeker`].
     async fn run_pairing_window(&self) -> Option<(AddrKind, BdAddr)> {
         info!("[dongle] pairing window open for {}s", DONGLE_PAIRING_WINDOW_SECS);
         self.scan.seeking_keyboard.reset();
-        self.scan.bonded_seen.reset();
+        self.scan.bonded_asked.reset();
         let deadline = Instant::now() + Duration::from_secs(DONGLE_PAIRING_WINDOW_SECS as u64);
-
-        let pick = async {
-            let (mut best_addr, mut best_rssi) = self.scan.seeking_keyboard.wait().await;
-            // Don't wait out the whole window: collect for 2s after the first one.
-            let gather = Instant::now() + Duration::from_secs(2);
-            while let Ok((addr, rssi)) = with_deadline(gather, self.scan.seeking_keyboard.wait()).await {
-                if rssi > best_rssi {
-                    (best_addr, best_rssi) = (addr, rssi);
-                }
-            }
-            (best_addr, best_rssi)
-        };
 
         let Ok(session) = with_deadline(deadline, start_scan(self.stack, DONGLE_SCAN_WINDOW, &[])).await else {
             info!("[dongle] pairing window closed, the scanner never started");
             return None;
         };
-        let found = match with_deadline(deadline, select(pick, self.scan.bonded_seen.wait())).await {
-            Ok(Either::First((addr, rssi))) => {
-                info!("[dongle] pairing candidate {:?} (rssi {})", addr.1, rssi);
-                Some(addr)
-            }
-            Ok(Either::Second(())) => {
-                debug!("[dongle] bonded keyboard is alive, closing the pairing window");
-                None
-            }
-            Err(_) => {
-                info!("[dongle] pairing window closed, no keyboard found");
-                None
-            }
-        };
+        let found = self.scan.pick_seeker(deadline).await;
+        match found {
+            Some((_, addr)) => info!("[dongle] pairing candidate {:?}", addr),
+            None => info!("[dongle] pairing window closed, no new keyboard"),
+        }
         // The connect that follows fails unless the controller has fully stopped scanning.
         session.stop().await;
         found
@@ -387,7 +418,7 @@ where
                 Ok(ConnectionEvent::PairingComplete { bond: Some(bond), .. }) => {
                     self.profiles
                         .add_profile_info(ProfileInfo {
-                            slot_num: BOND_SLOT,
+                            slot_num: current_profile(),
                             removed: false,
                             info: bond,
                             cccd_table: heapless::Vec::new(),
@@ -399,7 +430,8 @@ where
                 Ok(ConnectionEvent::PairingFailed(e)) => {
                     warn!("[dongle] pairing failed: {:?}", e);
                     if peer == Peer::Bonded {
-                        self.profiles.clear_bond(BOND_SLOT).await;
+                        self.profiles.clear_bond(current_profile()).await;
+                        self.pairing_due = true;
                     }
                     return false;
                 }
@@ -409,7 +441,8 @@ where
                 Ok(ConnectionEvent::Disconnected { reason }) => {
                     if peer == Peer::Bonded && reason == Status::AUTHENTICATION_FAILURE {
                         warn!("[dongle] bonded keyboard refused our key, dropping the bond");
-                        self.profiles.clear_bond(BOND_SLOT).await;
+                        self.profiles.clear_bond(current_profile()).await;
+                        self.pairing_due = true;
                     }
                     return false;
                 }
@@ -758,8 +791,10 @@ mod tests {
     use bt_hci::param::LeAdvReports;
 
     use super::*;
+    use crate::test_support::test_block_on as block_on;
 
     const BONDED: [u8; 6] = [1, 2, 3, 4, 5, 6];
+    const BONDED_TOO: [u8; 6] = [6, 5, 4, 3, 2, 1];
     const OTHER: [u8; 6] = [7, 8, 9, 10, 11, 12];
 
     const ADV_IND: u8 = 0;
@@ -783,36 +818,38 @@ mod tests {
         handler.on_adv_reports(reports.iter());
     }
 
+    /// Two bonded keyboards, in slots 0 and 5.
     fn bonded_handler() -> ScanHandler {
         let handler = ScanHandler::new();
-        handler.bonded_addr.lock(|a| a.set(Some(BdAddr::new(BONDED))));
+        let mut addrs = [None; DONGLE_KEYBOARDS];
+        addrs[0] = Some(BdAddr::new(BONDED));
+        addrs[5] = Some(BdAddr::new(BONDED_TOO));
+        handler.bonded_addrs.lock(|a| a.set(addrs));
         handler
     }
 
     #[test]
-    fn a_host_advertisement_blocks_adoption_but_never_triggers_a_connect() {
+    fn a_host_advertisement_never_triggers_a_connect() {
         let handler = bonded_handler();
         report(&handler, ADV_IND, BONDED, HOST_DATA);
-        assert!(handler.bonded_seen.signaled());
         assert!(!handler.bonded_asked.signaled());
     }
 
     #[test]
-    fn a_directed_advertisement_triggers_the_connect() {
+    fn a_directed_advertisement_names_the_keyboard_to_connect() {
         let handler = bonded_handler();
         report(&handler, ADV_DIRECT_IND, BONDED, &[]);
-        assert!(handler.bonded_asked.signaled());
-        assert!(handler.bonded_seen.signaled());
+        assert_eq!(handler.bonded_asked.try_take(), Some(0));
+        report(&handler, ADV_DIRECT_IND, BONDED_TOO, &[]);
+        assert_eq!(handler.bonded_asked.try_take(), Some(5));
     }
 
     #[test]
-    fn the_bonded_keyboard_seeking_again_triggers_the_connect() {
+    fn a_bonded_keyboard_seeking_again_triggers_the_connect() {
         let handler = bonded_handler();
-        report(&handler, ADV_IND, BONDED, SEEKING_DATA);
+        report(&handler, ADV_IND, BONDED_TOO, SEEKING_DATA);
         assert!(handler.seeking_keyboard.signaled());
-        assert!(handler.bonded_asked.signaled());
-        // Seeking does not count as "seen": it competes in the window's RSSI pick instead.
-        assert!(!handler.bonded_seen.signaled());
+        assert_eq!(handler.bonded_asked.try_take(), Some(5));
     }
 
     #[test]
@@ -821,7 +858,65 @@ mod tests {
         report(&handler, ADV_IND, OTHER, SEEKING_DATA);
         report(&handler, ADV_DIRECT_IND, OTHER, &[]);
         assert!(handler.seeking_keyboard.signaled());
-        assert!(!handler.bonded_seen.signaled());
         assert!(!handler.bonded_asked.signaled());
+    }
+
+    #[test]
+    fn a_new_keyboard_gets_a_free_slot_and_never_the_one_used_last() {
+        let addr = |n: u8| Address::random([n; 6]);
+        let mut bonded = [None; DONGLE_KEYBOARDS];
+        assert_eq!(slot_for_new(&bonded, addr(1).addr, 0), 0);
+        bonded[0] = Some(addr(1));
+        bonded[2] = Some(addr(3));
+        assert_eq!(slot_for_new(&bonded, addr(4).addr, 0), 1);
+        // Pairing again after clearing its side of the bond
+        assert_eq!(slot_for_new(&bonded, addr(3).addr, 0), 2);
+
+        let full = core::array::from_fn(|n| Some(addr(n as u8 + 1)));
+        assert_eq!(slot_for_new(&full, addr(5).addr, 0), 4);
+        assert_eq!(slot_for_new(&full, addr(99).addr, 3), 4);
+        assert_eq!(slot_for_new(&full, addr(99).addr, DONGLE_KEYBOARDS as u8 - 1), 0);
+    }
+
+    /// What a pairing window of 30s picks, and when, if these advertisements
+    /// arrive in it: milliseconds, kind, address, data.
+    fn window(reports: &[(u64, u8, [u8; 6], &[u8])]) -> (Option<[u8; 6]>, u64) {
+        let handler = bonded_handler();
+        let picked = block_on(select(handler.pick_seeker(Instant::from_secs(30)), async {
+            for &(at, kind, addr, data) in reports {
+                Timer::at(Instant::from_millis(at)).await;
+                report(&handler, kind, addr, data);
+            }
+            core::future::pending::<()>().await
+        }));
+        let Either::First(picked) = picked else { unreachable!() };
+        (picked.map(|(_, addr)| addr.into_inner()), Instant::now().as_millis())
+    }
+
+    #[test]
+    fn a_window_without_a_seeker_lets_a_bonded_keyboard_reconnect() {
+        assert_eq!(window(&[]), (None, 30_000));
+        // Its host advertising is no reason to hurry, asking for the dongle is.
+        assert_eq!(window(&[(100, ADV_IND, BONDED, HOST_DATA)]), (None, 30_000));
+        let asks = [
+            (1_000, ADV_DIRECT_IND, BONDED, &[][..]),
+            (1_200, ADV_DIRECT_IND, BONDED_TOO, &[]),
+        ];
+        assert_eq!(window(&asks), (None, 1_300));
+    }
+
+    #[test]
+    fn a_seeker_beats_a_bonded_keyboard_that_reconnects() {
+        let asks = (1_000, ADV_DIRECT_IND, BONDED, &[][..]);
+        assert_eq!(
+            window(&[asks, (1_250, ADV_IND, OTHER, SEEKING_DATA)]),
+            (Some(OTHER), 3_250)
+        );
+        assert_eq!(
+            window(&[(900, ADV_IND, OTHER, SEEKING_DATA), asks]),
+            (Some(OTHER), 2_900)
+        );
+        // Too late: the bonded one has the dongle by then.
+        assert_eq!(window(&[asks, (1_350, ADV_IND, OTHER, SEEKING_DATA)]), (None, 1_300));
     }
 }

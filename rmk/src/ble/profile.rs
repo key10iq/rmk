@@ -100,8 +100,8 @@ pub(crate) enum BleProfileAction {
 /// 3. Updating the bonding information of the active profile to the BLE stack
 /// 4. Handling profile switch, clear, and save operations
 ///
-/// `SLOTS` sizes the cache to the role: [`BOND_SLOTS`] for a keyboard, a single
-/// slot for a dongle.
+/// `SLOTS` sizes the cache to the role: [`BOND_SLOTS`] for a keyboard, one slot
+/// per remembered keyboard for a dongle.
 #[cfg(feature = "_ble")]
 pub(crate) struct ProfileManager<
     'b,
@@ -166,6 +166,12 @@ where
             .iter()
             .find(|bond_info| !bond_info.removed && bond_info.slot_num == active_profile)
             .cloned()
+    }
+
+    /// The bonds of all slots, not only the active one.
+    #[cfg(feature = "dongle")]
+    pub(crate) fn bonds(&self) -> impl Iterator<Item = &ProfileInfo> {
+        self.bonded_devices.iter().filter(|bond_info| !bond_info.removed)
     }
 
     /// Check if the `identity` is the bonded dongle's identity.

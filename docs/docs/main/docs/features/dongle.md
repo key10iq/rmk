@@ -16,11 +16,13 @@ BLE host profiles. Profile cycling never lands on it, so switching between your
 laptop and your phone doesn't disturb the dongle link, and pairing a new host
 doesn't cost you the dongle.
 
-The dongle bonds exactly one keyboard. Once bonded, it only ever reconnects
-that keyboard, and it drops the bond only when the keyboard rejects its key.
-Replacing the keyboard needs no host involvement and no reflashing: set the new
+The dongle remembers up to eight keyboards and relays one at a time: the first
+one that asks for it. The others can connect once that one is switched off or to
+a BLE host profile. It drops a bond only when the keyboard rejects its key.
+Adding a keyboard needs no host involvement and no reflashing: set the new
 keyboard seeking and power-cycle the dongle, which opens one pairing window at
-power-on (see [Pairing](#pairing)).
+power-on (see [Pairing](#pairing)). A ninth keyboard replaces one of the others,
+but never the one used last.
 
 The dongle also relays the **host configurator protocol**, so [Vial](./vial_support)
 and [Rynk](./rynk) work through the dongle exactly as they do over a direct
@@ -86,7 +88,7 @@ run_all!(usb_transport, dongle, storage).await;
 ```
 
 The dongle has no matrix, no keymap, and no storage of your layout — it only
-stores which keyboard it is bonded to.
+stores which keyboards it is bonded to.
 
 ## Pairing
 
@@ -96,7 +98,14 @@ stores which keyboard it is bonded to.
    dongle slot and starts seeking; the scanning dongle picks it up and pairs.
 3. From then on both sides reconnect on their own. A bonded dongle opens the
    pairing window exactly once, at power-on, and afterwards only reconnects its
-   bonded keyboard.
+   bonded keyboards.
+
+To add another keyboard, press `SwitchToDongle` on it, then power-cycle the
+dongle. In the pairing window, a keyboard that is seeking goes first, even if a
+bonded one asks to reconnect at the same time.
+
+After a change of keyboards, press **Refresh** in Vial or reconnect Rynk: the USB
+device stays the same, so they don't notice by themselves.
 
 `SwitchToDongle` is `User(N+5)`, where N is the number of BLE profiles — see
 [Wireless](./wireless) for the full list of profile keycodes. It exists only in

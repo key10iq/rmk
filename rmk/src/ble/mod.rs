@@ -16,7 +16,7 @@ use rmk_types::connection::ConnectionType;
 use rmk_types::led_indicator::LedIndicator;
 use trouble_host::prelude::*;
 
-use crate::ble::adv::{Adv, advertise};
+use crate::ble::adv::{Adv, advertise_to_host};
 use crate::ble::battery_service::BleBatteryServer;
 #[cfg(feature = "split")]
 use crate::ble::battery_service::BlePeripheralBatteryServer;
@@ -301,7 +301,7 @@ async fn run_ble_keyboard<
             set_ble_state(BleState::Advertising);
 
             match select(
-                advertise(&mut peripheral, &server.server, adv, Duration::from_secs(300)),
+                advertise_to_host(&mut peripheral, &server.server, adv, Duration::from_secs(300)),
                 // Fork patch: switching Bluetooth off ends advertising like a profile change
                 async {
                     select(profile_manager.update_profile(), toggle::wait_ble_disabled()).await;

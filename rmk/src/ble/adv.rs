@@ -1,10 +1,13 @@
 //! Every advertisement RMK sends, in one place.
 
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Timer, with_timeout};
 use trouble_host::prelude::appearance::human_interface_device::KEYBOARD;
 use trouble_host::prelude::service::{BATTERY, HUMAN_INTERFACE_DEVICE};
 use trouble_host::prelude::*;
+
+use crate::event::SubscribableEvent;
 
 /// Company identifier marking an advertisement as RMK's own.
 const RMK_ADV_COMPANY_ID: u16 = 0x5253;
@@ -13,6 +16,12 @@ const RMK_ADV_COMPANY_ID: u16 = 0x5253;
 // format between two RMK devices: append kinds, never renumber.
 const SPLIT_PERIPHERAL: u8 = 0;
 const DONGLE_SEEKING: u8 = 1;
+
+/// Fork patch: advertising interval to a host right after the search starts or after a key press.
+/// Windows scans for bonded devices in short windows, so at the slow 200 ms interval it can take
+/// 10-20 s until an advertisement falls into one.
+const HOST_FAST_INTERVAL: Duration = Duration::from_millis(30);
+const HOST_FAST_FOR: Duration = Duration::from_secs(30);
 
 /// An advertisement, named for the peer meant to answer it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -118,8 +127,59 @@ pub(crate) async fn advertise<'a, 'b, C: Controller, const ATT: usize, const CON
     adv: Adv<'_>,
     timeout: Duration,
 ) -> Result<GattConnection<'a, 'b, DefaultPacketPool>, BleHostError<C::Error>> {
+    advertise_with(peripheral, server, adv, adv.params(), timeout).await
+}
+
+/// Fork patch: [`advertise`] to a host, fast for the first [`HOST_FAST_FOR`], then at the normal
+/// interval. A key press during the slow part starts over with the fast one. Times out after
+/// `timeout` without a key press.
+pub(crate) async fn advertise_to_host<'a, 'b, C: Controller, const ATT: usize, const CONN: usize>(
+    peripheral: &mut Peripheral<'a, C, DefaultPacketPool>,
+    server: &'b AttributeServer<'_, NoopRawMutex, DefaultPacketPool, ATT, CONN>,
+    adv: Adv<'_>,
+    timeout: Duration,
+) -> Result<GattConnection<'a, 'b, DefaultPacketPool>, BleHostError<C::Error>> {
+    if !matches!(adv, Adv::Host { .. }) {
+        return advertise(peripheral, server, adv, timeout).await;
+    }
+    loop {
+        let fast = AdvertisementParameters {
+            interval_min: HOST_FAST_INTERVAL,
+            interval_max: HOST_FAST_INTERVAL,
+            ..adv.params()
+        };
+        match advertise_with(peripheral, server, adv, fast, HOST_FAST_FOR).await {
+            Err(BleHostError::BleHost(Error::Timeout)) => {}
+            result => return result,
+        }
+
+        // Subscribed only for the slow part, where the first event ends the wait: a subscriber
+        // that isn't read would stall `publish_event_async` once the channel fills.
+        let slow_for = timeout - HOST_FAST_FOR;
+        let mut key = crate::event::KeyboardEvent::subscriber();
+        match select(
+            advertise_with(peripheral, server, adv, adv.params(), slow_for),
+            key.next_message_pure(),
+        )
+        .await
+        {
+            Either::First(result) => return result,
+            Either::Second(_) => info!("[adv] key pressed, advertising fast again"),
+        }
+        drop(key);
+        Timer::after_millis(10).await;
+    }
+}
+
+async fn advertise_with<'a, 'b, C: Controller, const ATT: usize, const CONN: usize>(
+    peripheral: &mut Peripheral<'a, C, DefaultPacketPool>,
+    server: &'b AttributeServer<'_, NoopRawMutex, DefaultPacketPool, ATT, CONN>,
+    adv: Adv<'_>,
+    params: AdvertisementParameters,
+    timeout: Duration,
+) -> Result<GattConnection<'a, 'b, DefaultPacketPool>, BleHostError<C::Error>> {
     let mut buf = [0; 31];
-    let advertiser = peripheral.advertise(&adv.params(), adv.build(&mut buf)?).await?;
+    let advertiser = peripheral.advertise(&params, adv.build(&mut buf)?).await?;
     let conn = with_timeout(timeout, advertiser.accept())
         .await
         .map_err(|_| Error::Timeout)??;

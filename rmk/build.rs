@@ -11,6 +11,7 @@ fn main() {
     common::set_target_cfgs(&mut cfgs);
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RMK_BUILD_HASH");
 
     // Compute build hash and write to constants.rs
     let build_hash = compute_build_hash();
@@ -23,6 +24,13 @@ fn main() {
     fs::write(&dest_path, constants).expect("Failed to write constants.rs file");
 }
 fn compute_build_hash() -> u32 {
+    // Fork patch: a fixed hash from the environment (`.cargo/config.toml` `[env]`) keeps the
+    // storage across RMK rebuilds. Change it when the storage format or the matrix changes.
+    if let Ok(hash) = env::var("RMK_BUILD_HASH") {
+        return u32::from_str_radix(hash.trim().trim_start_matches("0x"), 16)
+            .expect("RMK_BUILD_HASH must be a hexadecimal u32");
+    }
+
     // Get the short hash of the latest Git commit. Use "unknown" if it fails
     let commit_id = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

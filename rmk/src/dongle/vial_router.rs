@@ -4,15 +4,22 @@
 //! in both directions. The relay reads nothing but the first byte — and only to
 //! echo the request back as `Unhandled` when there is no keyboard to ask.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{Read, Write};
 use rmk_types::protocol::vial::{VIAL_EP_SIZE, ViaCommand};
 
 use crate::RawMutex;
+
+/// How long after the start or a lost link the keyboard may be about to connect.
+const RECONNECT_SECS: u32 = 10;
+/// The desktop Vial repeats an unanswered request every second. One that isn't repeated for this
+/// long comes from a host that waits, such as Vial Web.
+const REPEAT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One Vial request or reply, always exactly one HID report.
 pub(super) type VialReport = [u8; VIAL_EP_SIZE];
@@ -30,6 +37,8 @@ pub struct DongleRouter {
     pub(super) to_host: Channel<RawMutex, VialReport, 4>,
     /// The dongle task has a keyboard connected and is draining `to_keyboard`.
     link_connected: AtomicBool,
+    /// When the last link was lost, in seconds since the start. The start itself counts as well.
+    link_lost_at: AtomicU32,
     /// Raised when a link stops relaying: only a live link drains `to_keyboard`,
     /// so a waiting [`Self::forward_report`] has to give up.
     link_dropped: Signal<RawMutex, ()>,
@@ -41,6 +50,7 @@ impl DongleRouter {
             to_keyboard: Channel::new(),
             to_host: Channel::new(),
             link_connected: AtomicBool::new(false),
+            link_lost_at: AtomicU32::new(0),
             link_dropped: Signal::new(),
         }
     }
@@ -56,6 +66,8 @@ impl DongleRouter {
     /// Called by the dongle task when the link drops: fail waiting forwards and
     /// drop the queue, so a keyboard connecting later can't replay a stale request.
     pub(super) fn link_down(&self) {
+        self.link_lost_at
+            .store(Instant::now().as_secs() as u32, Ordering::Relaxed);
         self.link_connected.store(false, Ordering::Relaxed);
         self.link_dropped.signal(());
         self.to_keyboard.clear();
@@ -74,6 +86,19 @@ impl DongleRouter {
             let mut report = [0u8; VIAL_EP_SIZE];
             if rx.read_exact(&mut report).await.is_err() {
                 return;
+            }
+            // Fork patch: the desktop Vial takes the stand-in answer of `forward_report` for real
+            // data and fails to load. While the keyboard may be about to connect, let it repeat
+            // its request instead, and answer only a host that waits.
+            while !self.link_connected.load(Ordering::Relaxed)
+                && (Instant::now().as_secs() as u32).saturating_sub(self.link_lost_at.load(Ordering::Relaxed))
+                    < RECONNECT_SECS
+            {
+                match with_timeout(REPEAT_TIMEOUT, rx.read_exact(&mut report)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => break,
+                }
             }
             self.forward_report(report).await;
         }
@@ -121,6 +146,7 @@ mod tests {
 
     use embassy_futures::join::join;
     use embassy_futures::yield_now;
+    use embassy_time::Timer;
     use embedded_io_async::{ErrorKind, ErrorType};
 
     use super::*;
@@ -159,6 +185,25 @@ mod tests {
         }
     }
 
+    /// Returns each report at its time in milliseconds, then stays silent like an idle host.
+    struct TimedRead(VecDeque<(u64, VialReport)>);
+
+    impl ErrorType for TimedRead {
+        type Error = ErrorKind;
+    }
+
+    impl Read for TimedRead {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            let Some(&(at, report)) = self.0.front() else {
+                return core::future::pending().await;
+            };
+            Timer::at(Instant::from_millis(at)).await;
+            self.0.pop_front();
+            buf[..VIAL_EP_SIZE].copy_from_slice(&report);
+            Ok(VIAL_EP_SIZE)
+        }
+    }
+
     struct VecWrite {
         captured: Vec<u8>,
     }
@@ -192,6 +237,80 @@ mod tests {
         tx.captured
     }
 
+    /// Sends the same request at each of `times`, with the keyboard connecting at `link_up` if
+    /// given, all in milliseconds since the start. Returns what the host got by `until`.
+    fn run_timed(router: &DongleRouter, times: &[u64], link_up: Option<u64>, until: u64) -> Vec<u8> {
+        let mut rx = TimedRead(times.iter().map(|&at| (at, request(0x01))).collect());
+        let mut tx = VecWrite { captured: Vec::new() };
+        let _ = block_on(with_timeout(
+            Duration::from_millis(until),
+            join(router.run_session(&mut rx, &mut tx), async {
+                if let Some(at) = link_up {
+                    Timer::at(Instant::from_millis(at)).await;
+                    router.link_up();
+                }
+            }),
+        ));
+        tx.captured
+    }
+
+    fn echo() -> Vec<u8> {
+        let mut report = request(0x01);
+        report[0] = ViaCommand::Unhandled as u8;
+        report.to_vec()
+    }
+
+    #[test]
+    fn a_repeated_request_reaches_the_keyboard_once_it_connects() {
+        let router = DongleRouter::new();
+        let captured = run_timed(&router, &[500, 1_500, 2_500], Some(2_000), 6_000);
+
+        assert!(captured.is_empty(), "no stand-in answer in between");
+        assert_eq!(router.to_keyboard.try_receive(), Ok(request(0x01)));
+        assert!(
+            router.to_keyboard.try_receive().is_err(),
+            "each request the keyboard gets is one answer, and the host waits for one"
+        );
+    }
+
+    #[test]
+    fn a_host_that_waits_gets_an_answer_while_the_keyboard_reconnects() {
+        // The keyboard stays away: the stand-in answer.
+        assert!(run_timed(&DongleRouter::new(), &[500], None, 2_400).is_empty());
+        assert_eq!(run_timed(&DongleRouter::new(), &[500], None, 2_600), echo());
+
+        // The keyboard comes: its own answer.
+        let router = DongleRouter::new();
+        assert!(run_timed(&router, &[500], Some(1_000), 2_600).is_empty());
+        assert_eq!(router.to_keyboard.try_receive(), Ok(request(0x01)));
+    }
+
+    #[test]
+    fn a_keyboard_that_stays_away_does_not_hold_up_a_repeating_host() {
+        let times: Vec<u64> = (0..20).map(|n| 500 + n * 1_000).collect();
+        assert!(run_timed(&DongleRouter::new(), &times[..10], None, 9_900).is_empty());
+        assert_eq!(run_timed(&DongleRouter::new(), &times[..11], None, 10_600), echo());
+    }
+
+    #[test]
+    fn a_lost_link_counts_as_reconnecting_again() {
+        let router = DongleRouter::new();
+        let mut rx = TimedRead(VecDeque::from([(31_000, request(0x01)), (32_000, request(0x01))]));
+        let mut tx = VecWrite { captured: Vec::new() };
+        let _ = block_on(with_timeout(
+            Duration::from_secs(33),
+            join(router.run_session(&mut rx, &mut tx), async {
+                Timer::after_secs(30).await;
+                router.link_down();
+                Timer::after_millis(1_500).await;
+                router.link_up();
+            }),
+        ));
+
+        assert!(tx.captured.is_empty());
+        assert_eq!(router.to_keyboard.try_receive(), Ok(request(0x01)));
+    }
+
     #[test]
     fn a_connected_keyboard_gets_the_report_byte_for_byte() {
         let router = DongleRouter::new();
@@ -207,11 +326,9 @@ mod tests {
     #[test]
     fn an_absent_keyboard_answers_the_unhandled_echo() {
         let router = DongleRouter::new();
-        // Idle reads let the host-transport task drain the queued answer before
-        // EOF ends the session.
-        let captured = run(&router, VecDeque::from([request(0x01).to_vec()]), 2);
+        let captured = run_timed(&router, &[12_000], None, 12_010);
 
-        assert_eq!(captured.len(), VIAL_EP_SIZE, "exactly one reply");
+        assert_eq!(captured.len(), VIAL_EP_SIZE, "exactly one reply, at once");
         assert_eq!(captured[0], ViaCommand::Unhandled as u8);
         assert_eq!(&captured[1..], &request(0x01)[1..], "the request's tail is echoed");
         assert!(

@@ -292,7 +292,15 @@ async fn run_ble_keyboard<
             // Fork patch: Bluetooth switched off by the user key: stay idle until it is back on
             if !toggle::ble_enabled() {
                 set_ble_state(BleState::Inactive);
-                toggle::wait_ble_enabled().await;
+                // Keep taking profile changes: the queue holds one, and the next profile key
+                // would block the whole keyboard on it.
+                select(toggle::wait_ble_enabled(), async {
+                    loop {
+                        profile_manager.update_profile().await;
+                    }
+                })
+                .await;
+                continue;
             }
 
             // Wait for 10ms to ensure the USB is checked

@@ -14,6 +14,13 @@ pub const BLE_TOGGLE_USER_KEY: u8 = crate::NUM_BLE_PROFILE as u8 + 4;
 #[cfg(feature = "split")]
 pub const BLE_TOGGLE_USER_KEY: u8 = crate::NUM_BLE_PROFILE as u8 + 6;
 
+/// User key id that makes USB the output, the next one free. Only in `dongle` builds: there the
+/// profile and dongle keys take the output off USB, see `Keyboard::process_user`.
+#[cfg(all(feature = "dongle", not(feature = "split")))]
+pub const USB_OUTPUT_USER_KEY: u8 = crate::NUM_BLE_PROFILE as u8 + 6;
+#[cfg(all(feature = "dongle", feature = "split"))]
+pub const USB_OUTPUT_USER_KEY: u8 = crate::NUM_BLE_PROFILE as u8 + 7;
+
 static BLE_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Wakes the BLE connection loop (its only waiter) when the setting changes
 static BLE_ENABLED_CHANGED: Signal<crate::RawMutex, ()> = Signal::new();

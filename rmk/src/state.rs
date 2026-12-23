@@ -134,6 +134,21 @@ pub(crate) async fn toggle_preferred() {
         .await;
 }
 
+/// Fork patch: make `t` the preferred transport and store it. The tri-mode output keys do this,
+/// see `Keyboard::process_user`.
+#[cfg(all(feature = "dongle", not(feature = "_no_usb")))]
+pub(crate) async fn prefer(t: ConnectionType) {
+    if current_connection_status().preferred == t {
+        return;
+    }
+    info!("Preferred transport: {:?}", t);
+    set_preferred_connection(t);
+    #[cfg(feature = "storage")]
+    crate::channel::FLASH_CHANNEL
+        .send(crate::storage::FlashOperationMessage::ConnectionType(t))
+        .await;
+}
+
 #[cfg(feature = "_ble")]
 pub(crate) fn current_profile() -> u8 {
     CONNECTION_STATUS.lock(|c| c.get().ble.profile)

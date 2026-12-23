@@ -22,10 +22,11 @@ use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy, LeSetScanParams};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use bt_hci::param::{AddrKind, BdAddr, LeAdvEventKind, Status};
 use embassy_futures::join::join;
-use embassy_futures::select::{Either, select, select3};
+use embassy_futures::select::{Either, select, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+use rmk_types::connection::UsbState;
 #[cfg(not(feature = "vial"))]
 use rmk_types::protocol::rynk::{RYNK_BLE_CHUNK_SIZE, RYNK_INPUT_CHAR_UUID, RYNK_OUTPUT_CHAR_UUID, RYNK_SERVICE_UUID};
 pub use router::DongleRouter;
@@ -47,8 +48,10 @@ use crate::ble::wait_for_stack_started;
 use crate::channel::send_hid_report;
 use crate::core_traits::Runnable;
 use crate::dongle::event::{DONGLE_EVENT_CHAR_UUID, DONGLE_EVENT_SERVICE_UUID, DongleEvent};
-use crate::event::{EventSubscriber, LedIndicatorEvent, SubscribableEvent, publish_event};
+use crate::event::{ConnectionStatusChangeEvent, EventSubscriber, LedIndicatorEvent, SubscribableEvent, publish_event};
 use crate::hid::{KeyboardReport, Report};
+use crate::keyboard::current_led_indicator;
+use crate::state::current_usb_state;
 use crate::{DONGLE_PAIRING_WINDOW_SECS, RawMutex};
 
 /// The dongle relays exactly one keyboard.
@@ -506,13 +509,34 @@ where
             }
         };
 
+        // Fork patch: starts with the current state, as the host reports only changes.
         let led_to_keyboard = async {
             let mut led_events = LedIndicatorEvent::subscriber();
+            let mut leds = current_led_indicator();
             loop {
-                let event = led_events.next_event().await;
                 let _ = client
-                    .write_characteristic_without_response(&chars.keyboard_output, &[event.0.into_bits()])
+                    .write_characteristic_without_response(&chars.keyboard_output, &[leds.into_bits()])
                     .await;
+                leds = led_events.next_event().await.0;
+            }
+        };
+
+        // Fork patch: the keyboard only sees the dongle, so tell it when the computer sleeps, the
+        // way a Bluetooth host does: HID Control Point, 0 = suspend, 1 = exit suspend.
+        let host_state_to_keyboard = async {
+            let mut changes = ConnectionStatusChangeEvent::subscriber();
+            let mut reported = true;
+            loop {
+                let awake = current_usb_state() == UsbState::Configured;
+                if awake != reported
+                    && client
+                        .write_characteristic_without_response(&chars.hid_control_point, &[awake as u8])
+                        .await
+                        .is_ok()
+                {
+                    reported = awake;
+                }
+                changes.next_event().await;
             }
         };
 
@@ -539,14 +563,21 @@ where
             }
         };
 
-        // Three independent loops, not one combined one: an LED update must not
+        // Independent loops, not one combined one: an LED update must not
         // wait behind a config write, or the other way around.
-        select3(keyboard_to_host, led_to_keyboard, request_to_keyboard).await;
+        select4(
+            keyboard_to_host,
+            led_to_keyboard,
+            host_state_to_keyboard,
+            request_to_keyboard,
+        )
+        .await;
     }
 }
 
 /// The characteristics the relay needs on the keyboard.
 struct KeyboardCharacteristics {
+    hid_control_point: Characteristic<[u8]>,
     keyboard_input: Characteristic<[u8]>,
     keyboard_output: Characteristic<[u8]>,
     mouse: Characteristic<[u8]>,
@@ -577,12 +608,9 @@ impl KeyboardCharacteristics {
         let hid = hid_services.next()?;
         let report_uuid = Uuid::new_short(0x2A4D);
         // The 9 must fit every characteristic `HidService` declares, or discovery fails.
-        let mut reports = client
-            .characteristics::<9>(&hid)
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|c| c.uuid == report_uuid);
+        let mut characteristics = client.characteristics::<9>(&hid).await.ok()?.into_iter();
+        let hid_control_point = characteristics.find(|c| c.uuid == Uuid::new_short(0x2A4C))?;
+        let mut reports = characteristics.filter(|c| c.uuid == report_uuid);
         let keyboard_input = reports.next()?;
         let keyboard_output = reports.next()?;
         let mouse = reports.next()?;
@@ -642,6 +670,7 @@ impl KeyboardCharacteristics {
         }
 
         Some(Self {
+            hid_control_point,
             keyboard_input,
             keyboard_output,
             mouse,

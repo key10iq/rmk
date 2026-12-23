@@ -36,7 +36,11 @@ use usbd_hid::descriptor::{MediaKeyboardReport, MouseReport, SystemControlReport
 #[cfg(feature = "vial")]
 use vial_router as router;
 
+#[cfg(not(feature = "llpm"))]
+use crate::ble::LlpmCmds;
 use crate::ble::adv::Adv;
+#[cfg(feature = "llpm")]
+use crate::ble::llpm::{self, LlpmCmds};
 use crate::ble::profile::{ProfileInfo, ProfileManager};
 use crate::ble::scan::{DONGLE_SCAN_WINDOW, scan_config, start_scan};
 use crate::ble::wait_for_stack_started;
@@ -155,7 +159,8 @@ where
     C: Controller
         + ControllerCmdAsync<LeSetPhy>
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
-        + ControllerCmdSync<LeSetScanParams>,
+        + ControllerCmdSync<LeSetScanParams>
+        + LlpmCmds,
 {
     async fn run(&mut self) -> ! {
         let controller = self.controller.take().expect("Dongle::run called twice");
@@ -191,7 +196,8 @@ where
     C: Controller
         + ControllerCmdAsync<LeSetPhy>
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
-        + ControllerCmdSync<LeSetScanParams>,
+        + ControllerCmdSync<LeSetScanParams>
+        + LlpmCmds,
 {
     async fn run(&mut self) -> ! {
         wait_for_stack_started().await;
@@ -233,6 +239,9 @@ where
     }
 
     async fn connect(&self, address: Address) -> Option<Connection<'b, DefaultPacketPool>> {
+        #[cfg(feature = "llpm")]
+        llpm::enable(self.stack).await;
+
         let mut central = self.stack.central();
 
         let config = ConnectConfig {
@@ -318,7 +327,7 @@ where
                 client.task(),
                 self.watch_connection(&conn),
                 self.discover_and_relay(
-                    #[cfg(not(feature = "vial"))]
+                    #[cfg(any(not(feature = "vial"), feature = "llpm"))]
                     &conn,
                     &client,
                 ),
@@ -338,6 +347,11 @@ where
         loop {
             match conn.next().await {
                 ConnectionEvent::Disconnected { .. } => return,
+                // Regular parameters would end the 1 ms interval.
+                #[cfg(feature = "llpm")]
+                ConnectionEvent::RequestConnectionParams(req) if llpm::is_llpm(conn) => {
+                    let _ = req.reject(self.stack).await;
+                }
                 ConnectionEvent::RequestConnectionParams(req) => self.accept_conn_params(req).await,
                 _ => {}
             }
@@ -408,7 +422,7 @@ where
     /// ends the connection.
     async fn discover_and_relay(
         &self,
-        #[cfg(not(feature = "vial"))] conn: &Connection<'_, DefaultPacketPool>,
+        #[cfg(any(not(feature = "vial"), feature = "llpm"))] conn: &Connection<'_, DefaultPacketPool>,
         client: &Client<'_, C>,
     ) -> Option<()> {
         let chars = KeyboardCharacteristics::discover(client).await?;
@@ -418,14 +432,22 @@ where
 
         self.router.link_up();
         info!("[dongle] relaying");
-        self.relay(
+        let relay = self.relay(
             #[cfg(not(feature = "vial"))]
             conn,
             client,
             &mut listener,
             &chars,
-        )
-        .await;
+        );
+        #[cfg(feature = "llpm")]
+        let switch_link = async {
+            if chars.llpm {
+                llpm::switch_link(self.stack, conn).await;
+            }
+        };
+        #[cfg(not(feature = "llpm"))]
+        let switch_link = core::future::ready(());
+        join(relay, switch_link).await;
         Some(())
     }
 
@@ -537,6 +559,9 @@ struct KeyboardCharacteristics {
     /// `None` on a keyboard whose firmware has no event service; the relay
     /// works without it, there is just nothing to publish.
     event: Option<Characteristic<[u8]>>,
+    /// The keyboard accepts a 1 ms interval.
+    #[cfg(feature = "llpm")]
+    llpm: bool,
 }
 
 impl KeyboardCharacteristics {
@@ -597,6 +622,8 @@ impl KeyboardCharacteristics {
         };
 
         let mut event = None;
+        #[cfg(feature = "llpm")]
+        let mut llpm = false;
         if let Ok(services) = client.services_by_uuid(&DONGLE_EVENT_SERVICE_UUID.into()).await
             && let Some(service) = services.into_iter().next()
         {
@@ -604,6 +631,14 @@ impl KeyboardCharacteristics {
                 .characteristic_by_uuid::<[u8]>(&service, &DONGLE_EVENT_CHAR_UUID.into())
                 .await
                 .ok();
+            #[cfg(feature = "llpm")]
+            {
+                let mut value = [0];
+                let read = client
+                    .read_characteristic_by_uuid(&service, &llpm::LLPM_CHAR_UUID.into(), &mut value)
+                    .await;
+                llpm = read.is_ok() && value == [1];
+            }
         }
 
         Some(Self {
@@ -615,6 +650,8 @@ impl KeyboardCharacteristics {
             config_input,
             config_output,
             event,
+            #[cfg(feature = "llpm")]
+            llpm,
         })
     }
 

@@ -5,6 +5,8 @@ use super::battery_service::BatteryService;
 #[cfg(feature = "split")]
 use super::battery_service::PeripheralBatteryServices;
 use super::device_info::DeviceConfigurationService;
+#[cfg(all(feature = "llpm", feature = "host"))]
+use crate::ble::llpm::LLPM_CHAR_UUID;
 #[cfg(all(feature = "dongle", feature = "host"))]
 use crate::dongle::event::{DONGLE_EVENT_CHAR_UUID, DONGLE_EVENT_MAX, DONGLE_EVENT_SERVICE_UUID};
 #[cfg(feature = "rynk")]
@@ -47,6 +49,9 @@ pub(crate) struct Server {
 pub(crate) struct DongleEventService {
     #[characteristic(uuid = DONGLE_EVENT_CHAR_UUID, notify, permissions(encrypted))]
     pub(crate) event: heapless::Vec<u8, DONGLE_EVENT_MAX>,
+    #[cfg(feature = "llpm")]
+    #[characteristic(uuid = LLPM_CHAR_UUID, read, permissions(encrypted))]
+    pub(crate) llpm: u8,
 }
 
 /// Rynk-over-GATT transport. The host writes request chunks to `output_data`;

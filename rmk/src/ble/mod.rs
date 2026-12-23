@@ -25,6 +25,8 @@ use crate::ble::device_info::{PnPID, VidSource};
 #[cfg(feature = "host")]
 use crate::ble::host::{HOST_WRITE_BUFFER_SIZE, HostGattHandler, HostWriteOutcome};
 use crate::ble::led::BleLedReader;
+#[cfg(feature = "llpm")]
+use crate::ble::llpm::LlpmCmds;
 #[cfg(feature = "passkey_entry")]
 use crate::ble::passkey::{PasskeyInputState, next_gatt_event};
 use crate::ble::profile::{BOND_SLOTS, ProfileInfo, ProfileManager, UPDATED_CCCD_TABLE, UPDATED_PROFILE};
@@ -47,6 +49,8 @@ pub(crate) mod device_info;
 #[cfg(feature = "host")]
 pub(crate) mod host;
 pub(crate) mod led;
+#[cfg(feature = "llpm")]
+pub mod llpm;
 #[cfg(feature = "_nrf_ble")]
 pub(crate) mod nrf;
 pub mod passkey;
@@ -59,6 +63,12 @@ pub mod toggle;
 
 #[cfg(all(feature = "subrating", feature = "_no_subrating"))]
 compile_error!("You may not enable feature `subrating` on unsupported platforms!");
+
+/// Fork patch: without the `llpm` feature the controller needs no vendor commands.
+#[cfg(not(feature = "llpm"))]
+pub trait LlpmCmds {}
+#[cfg(not(feature = "llpm"))]
+impl<C> LlpmCmds for C {}
 
 /// Max number of connections of a keyboard's BLE stack; a dongle sizes its
 /// own — see [`crate::dongle::Dongle`].
@@ -130,7 +140,7 @@ where
 #[cfg(not(feature = "split"))]
 impl<'a, C> Runnable for BleTransport<'a, C>
 where
-    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures> + LlpmCmds,
 {
     async fn run(&mut self) -> ! {
         // Load the preferred connection from storage
@@ -160,12 +170,14 @@ impl<
     #[cfg(not(feature = "subrating"))] C: Controller
         + ControllerCmdAsync<LeSetPhy>
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
-        + ControllerCmdSync<bt_hci::cmd::le::LeSetScanParams>,
+        + ControllerCmdSync<bt_hci::cmd::le::LeSetScanParams>
+        + LlpmCmds,
     #[cfg(feature = "subrating")] C: Controller
         + ControllerCmdAsync<LeSetPhy>
         + ControllerCmdSync<LeReadLocalSupportedFeatures>
         + ControllerCmdSync<bt_hci::cmd::le::LeSetScanParams>
-        + ControllerCmdAsync<LeSubrateRequest>,
+        + ControllerCmdAsync<LeSubrateRequest>
+        + LlpmCmds,
 > Runnable for BleTransport<'a, C>
 {
     async fn run(&mut self) -> ! {
@@ -210,7 +222,7 @@ impl<
 /// serves forever, joined with the stack runner and the sleep manager.
 async fn run_ble_keyboard<
     #[cfg(feature = "host")] 'r,
-    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures> + LlpmCmds,
 >(
     stack: &Stack<'_, C, DefaultPacketPool>,
     device_config: &DeviceConfig<'static>,
@@ -301,6 +313,12 @@ async fn run_ble_keyboard<
                 })
                 .await;
                 continue;
+            }
+
+            #[cfg(all(feature = "llpm", feature = "host"))]
+            {
+                let enabled = llpm::enable(stack).await;
+                server.set(&server.dongle_event_service.llpm, &(enabled as u8)).unwrap();
             }
 
             // Wait for 10ms to ensure the USB is checked
@@ -535,6 +553,9 @@ async fn gatt_events_task(server: &Server<'_>, conn: &GattConnection<'_, '_, Def
                         }
                     }
                     GattEvent::Write(event) => {
+                        #[cfg(feature = "llpm")]
+                        llpm::PEER_WROTE.signal(());
+
                         let encrypted = conn.raw().security_level()?.encrypted();
 
                         // trouble-host 0.7 exposes written bytes via a closure; copy them out
@@ -799,7 +820,7 @@ async fn serve_keyboard_connection<
     'a,
     'b,
     #[cfg(feature = "host")] 'r,
-    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures>,
+    C: Controller + ControllerCmdAsync<LeSetPhy> + ControllerCmdSync<LeReadLocalSupportedFeatures> + LlpmCmds,
 >(
     server: &'b Server<'_>,
     conn: &GattConnection<'a, 'b, DefaultPacketPool>,
@@ -846,14 +867,16 @@ async fn serve_keyboard_connection<
     #[cfg(feature = "split")]
     let battery_task = embassy_futures::join::join(ble_battery_server.run(), ble_peripheral_battery_server.run());
 
+    let conn_params_task = async {
+        #[cfg(feature = "llpm")]
+        if dongle_link {
+            llpm::keep_link(stack, conn).await;
+        }
+        set_conn_params(stack, conn).await;
+    };
+
     let communication_task = async {
-        if let Either3::First(e) = select3(
-            gatt_events_task(server, conn),
-            set_conn_params(stack, conn),
-            battery_task,
-        )
-        .await
-        {
+        if let Either3::First(e) = select3(gatt_events_task(server, conn), conn_params_task, battery_task).await {
             error!("[gatt_events_task] end: {:?}", e)
         }
     };

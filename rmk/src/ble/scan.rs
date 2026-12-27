@@ -14,6 +14,10 @@ pub(crate) const SPLIT_CENTRAL_SCAN_WINDOW: Duration = Duration::from_millis(30)
 #[cfg(feature = "dongle")]
 pub(crate) const DONGLE_SCAN_WINDOW: Duration = Duration::from_millis(60);
 
+/// Fork patch: the same while connecting to a keyboard it has found.
+#[cfg(feature = "dongle")]
+pub(crate) const DONGLE_CONNECT_WINDOW: Duration = Duration::from_millis(100);
+
 /// A passive scan listening for `window` out of every 100ms.
 pub(crate) fn scan_config(window: Duration) -> ScanConfig<'static> {
     ScanConfig {

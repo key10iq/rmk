@@ -359,6 +359,18 @@ async fn run_ble_keyboard<
                         disconnect(&conn).await;
                         continue;
                     }
+                    // Fork patch: a keyboard that seeks a dongle advertises openly, and a computer that is
+                    // paired with another profile takes that for its keyboard. Left alone, it keeps
+                    // reconnecting, and the dongle hardly ever gets a turn.
+                    #[cfg(feature = "dongle")]
+                    if crate::state::current_profile() == crate::ble::profile::DONGLE_PROFILE
+                        && active_bond_info.is_none()
+                        && profile_manager.is_bonded_host(&conn.raw().peer_identity())
+                    {
+                        warn!("[ble] a bonded host connected while seeking a dongle, disconnecting");
+                        disconnect(&conn).await;
+                        continue;
+                    }
                     // When connecting to BLE host, check the connected peer is not a dongle.
                     #[cfg(feature = "dongle")]
                     if crate::state::current_profile() != crate::ble::profile::DONGLE_PROFILE

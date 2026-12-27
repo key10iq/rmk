@@ -43,7 +43,7 @@ use crate::ble::adv::Adv;
 #[cfg(feature = "llpm")]
 use crate::ble::llpm::{self, LlpmCmds};
 use crate::ble::profile::{ProfileInfo, ProfileManager};
-use crate::ble::scan::{DONGLE_SCAN_WINDOW, scan_config, start_scan};
+use crate::ble::scan::{DONGLE_CONNECT_WINDOW, DONGLE_SCAN_WINDOW, scan_config, start_scan};
 use crate::ble::wait_for_stack_started;
 use crate::channel::send_hid_report;
 use crate::core_traits::Runnable;
@@ -60,6 +60,11 @@ const DONGLE_CONNECTIONS_MAX: usize = 1;
 /// Fork patch: how many keyboards the dongle remembers, one bond slot each. Their addresses have to
 /// fit into the controller's filter accept list, which holds 8 on Nordic chips.
 const DONGLE_KEYBOARDS: usize = 8;
+
+/// Fork patch: how often the dongle tries to pair with a keyboard that seeks one. Once the dongle knows
+/// a keyboard, a single failed try would leave the new one waiting until the dongle is plugged in again.
+/// Tries do fail: a computer that is paired with the new keyboard answers its advertisements as well.
+const PAIRING_TRIES: u8 = 10;
 
 /// trouble's `CHANNELS` counts only dynamic L2CAP channels (fixed
 /// signalling/ATT/SMP are free); the dongle only talks GATT, so zero.
@@ -217,7 +222,7 @@ where
             scan: &scan,
             router: self.router,
             profiles: ProfileManager::new(stack),
-            pairing_due: true,
+            pairing_due: PAIRING_TRIES,
         };
 
         join(crate::ble::ble_task(stack.runner(), &scan), central.run()).await;
@@ -234,9 +239,10 @@ struct DongleCentral<'b, 's: 'b, C: Controller + ControllerCmdAsync<LeSetPhy>> {
     /// One slot per remembered keyboard; the active one belongs to the keyboard
     /// that is connected or was connected last.
     profiles: ProfileManager<'b, 's, C, DefaultPacketPool, DONGLE_KEYBOARDS>,
-    /// Open a pairing window before looking for the bonded keyboards: once at
-    /// boot, and for a keyboard that has cleared its side of a bond.
-    pairing_due: bool,
+    /// Open a pairing window before looking for the bonded keyboards, up to this
+    /// many times if pairing fails: at boot, and for a keyboard that has cleared
+    /// its side of a bond.
+    pairing_due: u8,
 }
 
 impl<'b, 's: 'b, C> DongleCentral<'b, 's, C>
@@ -264,8 +270,10 @@ where
                 .lock(|addrs| addrs.set(bonded.map(|bond| bond.map(|addr: Address| addr.addr))));
             let known: heapless::Vec<Address, DONGLE_KEYBOARDS> = bonded.iter().flatten().copied().collect();
 
-            let (slot, address, peer) = if core::mem::take(&mut self.pairing_due) || known.is_empty() {
+            let (slot, address, peer) = if self.pairing_due > 0 || known.is_empty() {
+                self.pairing_due = self.pairing_due.saturating_sub(1);
                 let Some((kind, addr)) = self.run_pairing_window().await else {
+                    self.pairing_due = 0;
                     continue;
                 };
                 (
@@ -309,9 +317,10 @@ where
                 supervision_timeout: Duration::from_secs(30),
                 ..Default::default()
             },
+            // Fork patch: listen all the time, a new keyboard's computer may compete for it
             scan_config: ScanConfig {
                 filter_accept_list: &[address],
-                ..scan_config(DONGLE_SCAN_WINDOW)
+                ..scan_config(DONGLE_CONNECT_WINDOW)
             },
         };
         // If the keyboard is absent the attempt times out; the caller's loop retries.
@@ -424,14 +433,18 @@ where
                             cccd_table: heapless::Vec::new(),
                         })
                         .await;
+                    self.pairing_due = 0;
                     return true;
                 }
-                Ok(ConnectionEvent::Encrypted { .. } | ConnectionEvent::PairingComplete { .. }) => return true,
+                Ok(ConnectionEvent::Encrypted { .. } | ConnectionEvent::PairingComplete { .. }) => {
+                    self.pairing_due = 0;
+                    return true;
+                }
                 Ok(ConnectionEvent::PairingFailed(e)) => {
                     warn!("[dongle] pairing failed: {:?}", e);
                     if peer == Peer::Bonded {
                         self.profiles.clear_bond(current_profile()).await;
-                        self.pairing_due = true;
+                        self.pairing_due = PAIRING_TRIES;
                     }
                     return false;
                 }
@@ -442,7 +455,7 @@ where
                     if peer == Peer::Bonded && reason == Status::AUTHENTICATION_FAILURE {
                         warn!("[dongle] bonded keyboard refused our key, dropping the bond");
                         self.profiles.clear_bond(current_profile()).await;
-                        self.pairing_due = true;
+                        self.pairing_due = PAIRING_TRIES;
                     }
                     return false;
                 }

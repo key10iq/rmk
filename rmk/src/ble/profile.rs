@@ -188,6 +188,16 @@ where
         })
     }
 
+    /// Fork patch: whether `identity` is a host bonded to one of the normal profiles.
+    #[cfg(feature = "dongle")]
+    pub(crate) fn is_bonded_host(&self, identity: &Identity) -> bool {
+        self.bonded_devices.iter().any(|bond_info| {
+            !bond_info.removed
+                && bond_info.slot_num != DONGLE_PROFILE
+                && bond_info.info.identity.match_identity(identity)
+        })
+    }
+
     /// Update bonding information in the stack according to the current active profile
     pub(crate) fn update_stack_bonds(&self) {
         // Drain one at a time rather than collecting: the stack holds bonds this

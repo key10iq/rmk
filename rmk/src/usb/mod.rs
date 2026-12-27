@@ -24,6 +24,9 @@ use crate::light::UsbLedReader;
 use crate::state::{current_usb_state, set_usb_state};
 
 // The Rynk vendor interface serves the keyboard's Rynk session and the dongle's router.
+#[cfg(feature = "mode_keys")]
+#[cfg_attr(not(feature = "_nrf_ble"), allow(dead_code))]
+pub mod cable;
 #[cfg(any(feature = "rynk", all(feature = "dongle", not(feature = "vial"))))]
 pub(crate) mod rynk;
 #[cfg(feature = "vial")]

@@ -72,6 +72,9 @@ pub(crate) fn update_status(f: impl FnOnce(&mut ConnectionStatus)) {
         crate::channel::clear_and_release_report_channel(prev_active);
     }
 
+    #[cfg(all(feature = "mode_keys", not(feature = "_no_usb")))]
+    crate::usb::cable::status_changed(&new);
+
     publish_event(ConnectionStatusChangeEvent(new));
 }
 

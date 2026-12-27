@@ -9,7 +9,8 @@
 //! - `User(N+2)`, split keyboards only: held for 5 s, it forgets the other half (stock `User(N+4)`).
 //!
 //! The mode is RMK's preferred connection, so it is stored. A wireless mode that isn't connected
-//! leaves the output to a USB host, if there is one.
+//! leaves the output to a USB host, if there is one. While the keyboard works through the dongle, it is
+//! not on USB, see `usb/cable.rs`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

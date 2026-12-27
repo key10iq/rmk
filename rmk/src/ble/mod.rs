@@ -644,6 +644,8 @@ async fn gatt_events_task(server: &Server<'_>, conn: &GattConnection<'_, '_, Def
                             //   - 0: HID_CTRL_SUSPEND
                             //   - 1: HID_CTRL_EXIT_SUSPEND
                             if data_len == 1 {
+                                #[cfg(all(feature = "mode_keys", not(feature = "_no_usb")))]
+                                crate::usb::cable::computer_awake(data[0] != 0);
                                 match data[0] {
                                     0 => request_sleep(),
                                     1 => report_activity(),

@@ -12,6 +12,7 @@
 //! - [`DongleCentral::run`]: find a keyboard, connect, secure, relay, repeat.
 
 pub(crate) mod event;
+pub mod link;
 #[cfg(not(feature = "vial"))]
 mod router;
 #[cfg(feature = "vial")]
@@ -22,7 +23,7 @@ use bt_hci::cmd::le::{LeReadLocalSupportedFeatures, LeSetPhy, LeSetScanParams};
 use bt_hci::controller::{ControllerCmdAsync, ControllerCmdSync};
 use bt_hci::param::{AddrKind, BdAddr, LeAdvEventKind, Status};
 use embassy_futures::join::join;
-use embassy_futures::select::{Either, select, select3, select4};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
@@ -75,12 +76,13 @@ const DONGLE_L2CAP_CHANNELS_MAX: usize = 0;
 /// after the new pairing succeeds — one slot would lose the new bond on reboot.
 type DongleBleResources = HostResources<DefaultPacketPool, DONGLE_CONNECTIONS_MAX, DONGLE_L2CAP_CHANNELS_MAX, 1, 2>;
 
-/// What the 4 covers:
+/// What the 6 covers:
 /// - the keyboard report service
 /// - the host-protocol(rynk or vial) HID service
 /// - rynk's custom service
 /// - the dongle event service
-type Client<'a, C> = GattClient<'a, C, DefaultPacketPool, 4>;
+/// - fork patch: Generic Access and Device Information, for the keyboard's name
+type Client<'a, C> = GattClient<'a, C, DefaultPacketPool, 6>;
 
 /// Which keyboard a connection is to. Decides whether the link pairs or
 /// encrypts, and whether a rejected key means the stored bond is dead.
@@ -366,7 +368,7 @@ where
         } else if let Ok(client) = Client::new(self.stack, &conn).await {
             // The client task receives notifications and the watcher drains connection
             // events; the relay runs beside them and ends when either one ends.
-            select3(
+            let ended = select4(
                 client.task(),
                 self.watch_connection(&conn),
                 self.discover_and_relay(
@@ -374,22 +376,37 @@ where
                     &conn,
                     &client,
                 ),
+                link::restart_requested(),
             )
             .await;
 
             self.router.link_down();
             release_held_keys().await;
             info!("[dongle] disconnected");
+            // Fork patch: tell the binary how it ended.
+            if let Either4::Fourth(()) = ended {
+                conn.disconnect();
+                let _ = with_timeout(Duration::from_millis(500), self.watch_connection(&conn)).await;
+                crate::boot::reboot_keyboard();
+            }
+            let reason = match ended {
+                Either4::Second(reason) => Some(reason),
+                // The client task notices a lost link too, and may be first.
+                _ => with_timeout(Duration::from_millis(100), self.watch_connection(&conn))
+                    .await
+                    .ok(),
+            };
+            link::lost(reason == Some(Status::REMOTE_USER_TERMINATED_CONN));
         }
         conn.disconnect();
     }
 
     /// Keep draining connection events for the connection's whole life: a full
     /// queue drops new events, including the disconnect this returns on.
-    async fn watch_connection(&self, conn: &Connection<'_, DefaultPacketPool>) {
+    async fn watch_connection(&self, conn: &Connection<'_, DefaultPacketPool>) -> Status {
         loop {
             match conn.next().await {
-                ConnectionEvent::Disconnected { .. } => return,
+                ConnectionEvent::Disconnected { reason } => return reason,
                 // Regular parameters would end the 1 ms interval.
                 #[cfg(feature = "llpm")]
                 ConnectionEvent::RequestConnectionParams(req) if llpm::is_llpm(conn) => {
@@ -496,8 +513,30 @@ where
         };
         #[cfg(not(feature = "llpm"))]
         let switch_link = core::future::ready(());
-        join(relay, switch_link).await;
+        let prepare_link = async {
+            link::connected(self.read_name(client).await);
+            switch_link.await;
+        };
+        join(relay, prepare_link).await;
         Some(())
+    }
+
+    /// Fork patch: what the keyboard calls itself.
+    async fn read_name(&self, client: &Client<'_, C>) -> link::KeyboardName {
+        let read = async |service: u16, characteristic: u16| {
+            let mut value = [0u8; link::MAX_LEN];
+            let services = client.services_by_uuid(&Uuid::new_short(service)).await.ok()?;
+            let len = client
+                .read_characteristic_by_uuid(services.first()?, &Uuid::new_short(characteristic), &mut value)
+                .await
+                .ok()?;
+            Some(link::text(&value[..len.min(value.len())]))
+        };
+        link::KeyboardName {
+            // Generic Access: Device Name, and Device Information: Manufacturer Name
+            product: read(0x1800, 0x2A00).await.unwrap_or_default(),
+            manufacturer: read(0x180A, 0x2A29).await.unwrap_or_default(),
+        }
     }
 
     /// Relay both directions until this future is dropped. `NOTIF_MTU` is
@@ -573,7 +612,17 @@ where
             let mut changes = ConnectionStatusChangeEvent::subscriber();
             let mut reported = true;
             loop {
-                let awake = current_usb_state() == UsbState::Configured;
+                let usb = current_usb_state();
+                let awake = usb == UsbState::Configured;
+                // A dongle that appears on USB together with its keyboard isn't ready yet. That is
+                // no reason to put the keyboard's lights out for a moment.
+                if !awake
+                    && reported
+                    && usb != UsbState::Suspended
+                    && with_timeout(Duration::from_secs(3), changes.next_event()).await.is_ok()
+                {
+                    continue;
+                }
                 if awake != reported
                     && client
                         .write_characteristic_without_response(&chars.hid_control_point, &[awake as u8])

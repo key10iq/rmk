@@ -20,7 +20,7 @@ use usbd_hid::descriptor::{MediaKeyboardReport, SystemControlReport};
 use crate::ble::sleep::report_activity;
 use crate::channel::send_hid_report;
 use crate::core_traits::Runnable;
-#[cfg(all(feature = "split", feature = "_ble"))]
+#[cfg(all(feature = "split", feature = "_ble", not(feature = "mode_keys")))]
 use crate::event::ClearPeerEvent;
 use crate::event::{
     ActionEvent, KeyboardEvent, KeyboardEventPos, ModifierEvent, SubscribableEvent, publish_event, publish_event_async,
@@ -1684,7 +1684,7 @@ impl<'a> Keyboard<'a> {
     /// True when the key is still down 5s later. A release inside the window is
     /// pushed back to `unprocessed_events`, so it replays as a short press.
     #[cfg(feature = "_ble")]
-    async fn held_for_5s(&mut self) -> bool {
+    pub(crate) async fn held_for_5s(&mut self) -> bool {
         match select(
             embassy_time::Timer::after_millis(5000),
             self.keyboard_event_subscriber.next_message_pure(),
@@ -1701,6 +1701,8 @@ impl<'a> Keyboard<'a> {
         }
     }
 
+    // Fork patch: the `mode_keys` feature brings its own, see `ble/mode.rs`
+    #[cfg(not(feature = "mode_keys"))]
     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
         debug!("Processing user key id: {:?}, event: {:?}", id, event);
 
@@ -1759,18 +1761,6 @@ impl<'a> Keyboard<'a> {
                 // Fork patch: Bluetooth on/off (id differs in split builds, see ble/toggle.rs)
                 if id == crate::ble::toggle::BLE_TOGGLE_USER_KEY {
                     crate::ble::toggle::toggle_ble_enabled();
-                }
-                // Fork patch, tri-mode: the keys that pick a profile or the dongle also move the
-                // output off a USB host, and one more key moves it back.
-                #[cfg(all(feature = "dongle", not(feature = "_no_usb")))]
-                {
-                    use rmk_types::connection::ConnectionType;
-                    let picks_wireless = id < NUM_BLE_PROFILE as u8 + 2 || id == NUM_BLE_PROFILE as u8 + 5;
-                    if picks_wireless && crate::state::active_transport() == Some(ConnectionType::Usb) {
-                        crate::state::prefer(ConnectionType::Ble).await;
-                    } else if id == crate::ble::toggle::USB_OUTPUT_USER_KEY {
-                        crate::state::prefer(ConnectionType::Usb).await;
-                    }
                 }
                 // Short press of the dongle key: switch to the dongle slot. Also runs
                 // after a 5s hold, where it is a no-op (the hold already put the
@@ -2100,7 +2090,7 @@ pub enum HeldKeyDecision {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 
     use embassy_time::Duration;
     use rmk_types::action::KeyAction;
@@ -2156,7 +2146,7 @@ mod test {
         Keyboard::new(keymap_ref)
     }
 
-    fn create_test_keyboard() -> Keyboard<'static> {
+    pub(crate) fn create_test_keyboard() -> Keyboard<'static> {
         create_test_keyboard_with_config(BehaviorConfig::default())
     }
 
@@ -2181,37 +2171,6 @@ mod test {
             let mut keyboard = create_test_keyboard();
             keyboard.register_key(HidKeyCode::A, KeyboardEvent::key(2, 1, true));
             assert_eq!(keyboard.held_keycodes[0], HidKeyCode::A);
-        };
-        block_on(main);
-    }
-
-    #[cfg(all(feature = "dongle", not(feature = "_no_usb")))]
-    #[test]
-    fn output_keys_move_between_usb_and_wireless() {
-        use rmk_types::ble::BleState;
-        use rmk_types::connection::{ConnectionType, UsbState};
-
-        use crate::NUM_BLE_PROFILE;
-        use crate::ble::toggle::USB_OUTPUT_USER_KEY;
-        use crate::channel::{BLE_PROFILE_CHANNEL, FLASH_CHANNEL};
-        use crate::state::{active_transport, set_ble_state, set_usb_state};
-
-        let main = async {
-            let mut keyboard = create_test_keyboard();
-            let release = KeyboardEvent::key(0, 0, false);
-            set_usb_state(UsbState::Configured);
-            set_ble_state(BleState::Connected);
-
-            // Profile keys, Next, Previous, the dongle key
-            let n = NUM_BLE_PROFILE as u8;
-            for wireless_key in (0..n + 2).chain([n + 5]) {
-                keyboard.process_user(USB_OUTPUT_USER_KEY, release).await;
-                assert_eq!(active_transport(), Some(ConnectionType::Usb));
-                keyboard.process_user(wireless_key, release).await;
-                assert_eq!(active_transport(), Some(ConnectionType::Ble), "user key {wireless_key}");
-                BLE_PROFILE_CHANNEL.clear();
-                FLASH_CHANNEL.clear();
-            }
         };
         block_on(main);
     }

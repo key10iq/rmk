@@ -161,6 +161,9 @@ dongle = [
 ## 7.5 ms. The controller library that has the mode is the one with both roles, so enable the
 ## `peripheral` and `central` features of `nrf-sdc` as well.
 llpm = ["dongle", "dep:nrf-sdc"]
+## Fork patch: one user key per mode (each Bluetooth profile, the 2.4 GHz dongle, USB) in place of the
+## stock user keys. For keyboards, see `ble/mode.rs`.
+mode_keys = ["dongle"]
 
 ## Enable the storage. The storage is optional to save memory
 storage = [

@@ -81,6 +81,7 @@ impl Default for ProfileInfo {
 }
 
 /// BLE profile switch action
+#[cfg_attr(feature = "mode_keys", allow(dead_code))]
 pub(crate) enum BleProfileAction {
     Switch(u8),
     Previous,

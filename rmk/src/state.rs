@@ -110,14 +110,15 @@ pub(crate) async fn load_preferred_connection() -> ConnectionType {
     let stored: Option<ConnectionType> = None;
     match stored {
         Some(c) => c,
-        #[cfg(feature = "_no_usb")]
+        // Fork patch: with `mode_keys`, USB would keep the radio of a new keyboard off
+        #[cfg(any(feature = "_no_usb", feature = "mode_keys"))]
         None => ConnectionType::Ble,
-        #[cfg(not(feature = "_no_usb"))]
+        #[cfg(not(any(feature = "_no_usb", feature = "mode_keys")))]
         None => ConnectionType::Usb,
     }
 }
 
-#[cfg(all(feature = "_ble", not(feature = "_no_usb")))]
+#[cfg(all(feature = "_ble", not(feature = "_no_usb"), not(feature = "mode_keys")))]
 pub(crate) async fn toggle_preferred() {
     let mut new = ConnectionType::Usb;
     update_status(|c| {
@@ -134,9 +135,9 @@ pub(crate) async fn toggle_preferred() {
         .await;
 }
 
-/// Fork patch: make `t` the preferred transport and store it. The tri-mode output keys do this,
-/// see `Keyboard::process_user`.
-#[cfg(all(feature = "dongle", not(feature = "_no_usb")))]
+/// Fork patch: make `t` the preferred transport and store it. The mode keys do this, see
+/// `ble/mode.rs`.
+#[cfg(feature = "mode_keys")]
 pub(crate) async fn prefer(t: ConnectionType) {
     if current_connection_status().preferred == t {
         return;

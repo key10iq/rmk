@@ -51,6 +51,8 @@ pub(crate) mod host;
 pub(crate) mod led;
 #[cfg(feature = "llpm")]
 pub mod llpm;
+#[cfg(feature = "mode_keys")]
+pub mod mode;
 #[cfg(feature = "_nrf_ble")]
 pub(crate) mod nrf;
 pub mod passkey;
@@ -146,6 +148,8 @@ where
         // Load the preferred connection from storage
         let preferred = crate::state::load_preferred_connection().await;
         crate::state::set_preferred_connection(preferred);
+        #[cfg(feature = "mode_keys")]
+        toggle::set_ble_enabled(preferred == rmk_types::connection::ConnectionType::Ble);
 
         let controller = self.controller.take().expect("BleTransport::run called twice");
         // Exactly one link — the host.
@@ -184,6 +188,8 @@ impl<
         // Load the preferred connection from storage
         let preferred = crate::state::load_preferred_connection().await;
         crate::state::set_preferred_connection(preferred);
+        #[cfg(feature = "mode_keys")]
+        toggle::set_ble_enabled(preferred == rmk_types::connection::ConnectionType::Ble);
 
         let controller = self.controller.take().expect("BleTransport::run called twice");
 
@@ -300,6 +306,8 @@ async fn run_ble_keyboard<
             };
             #[cfg(not(feature = "dongle"))]
             let adv = Adv::Host { name: product_name };
+            #[cfg(feature = "mode_keys")]
+            mode::set_pairing(profile_manager.active_bond_info().is_none());
 
             // Fork patch: Bluetooth switched off by the user key: stay idle until it is back on
             if !toggle::ble_enabled() {

@@ -61,6 +61,13 @@ Vial user keycodes can be configured to operate wireless profiles. Suppose that 
 - `User(N+4)`: clear the stored split peer bond — hold the key for 5 seconds (BLE split keyboards only)
 - `User(N+5)`: switch to the dongle bond slot, a slot of its own that profile cycling never reaches. Hold the key for 5 seconds to clear that bond and go looking for another dongle. Keyboards built with the `dongle` feature only — see [Dongle](./dongle).
 
+Fork patch: the `mode_keys` feature replaces these keys with one key per mode, for keyboards with a 2.4 GHz dongle:
+
+- `User0` - `User(N-1)`: Bluetooth with that profile. Hold the key for 5 seconds to forget its host and pair a new one
+- `UserN`: the dongle. Hold the key for 5 seconds to forget it and pair a new one
+- `User(N+1)`: USB. The radio stays off until one of the keys above is pressed
+- `User(N+2)`: clear the stored split peer bond — hold the key for 5 seconds (BLE split keyboards only)
+
 Vial also provides a way to customize the displayed keycode, see `customKeycodes` in [this example](https://github.com/rmk-rs/rmk/blob/main/examples/use_rust/nrf52840_ble/vial.json). If `customKeycodes` are configured, the `User0` ~ `User(N+3)` will be displayed as `BT0`, ..., `Switch Output`.
 
 If you've connected a host to a profile, other devices will not be able to connect to this profile: the keyboard immediately disconnects any device that doesn't match the profile's stored bond. To pair a different host to that profile, clear it first, for example by holding the profile's key for 5 seconds.
